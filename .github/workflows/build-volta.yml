@@ -25,6 +25,7 @@ jobs:
         with:
           repository: ggml-org/llama.cpp
           ref: ${{ github.event.inputs.llama_ref || 'master' }}
+          fetch-depth: 0
           path: llama.cpp
 
       - name: Patch Volta sm_70 Odd-GQA and Quantized KV Cache Pool

@@ -21,36 +21,41 @@ if (-not (Test-Path $commonPath)) {
 Write-Host "Reading $fattnPath..."
 $contentFattn = Get-Content $fattnPath -Raw
 
-# 1.1 Route odd GQA ratio to BEST_FATTN_KERNEL_TILE on Volta in ggml_cuda_get_best_fattn_kernel
+# 1.1 Route odd GQA ratio to TILE kernel on Volta in ggml_cuda_get_best_fattn_kernel
 $target1 = "if (volta_mma_available(cc) && Q->ne[0] != 40 && Q->ne[0] != 72) {"
+$tileFallbackSym = if ($contentFattn.Contains("const best_fattn_kernel tile_kernel =")) { "tile_kernel" } else { "BEST_FATTN_KERNEL_TILE" }
 $replacement1 = @"
 if (volta_mma_available(cc) && Q->ne[0] != 40 && Q->ne[0] != 72) {
         if (gqa_ratio % 2 != 0) {
-            return BEST_FATTN_KERNEL_TILE; // Fallback to TILE kernel on Volta for odd GQA (e.g. 7:1) to prevent unaligned WMMA deadlock
+            return $tileFallbackSym; // Fallback to TILE kernel on Volta for odd GQA (e.g. 7:1) to prevent unaligned WMMA deadlock
         }
 "@
 
 if ($contentFattn.Contains($target1)) {
     $contentFattn = $contentFattn.Replace($target1, $replacement1)
-    Write-Host "[OK] Patched kernel selection for Volta odd GQA"
+    Write-Host "[OK] Patched kernel selection for Volta odd GQA ($tileFallbackSym)"
 } else {
     throw "Could not find target1 in $fattnPath"
 }
 
 # 1.2 Safety net in switch_ncols2 on Volta: call ext_tile instead of ncols1<1>
-$target2 = "ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1<DKQ, DV, 1>(ctx, dst);"
+$target2New = "ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1<DKQ, DV, 1, type_K, type_V>(ctx, dst);"
+$target2Legacy = "ggml_cuda_flash_attn_ext_mma_f16_switch_ncols1<DKQ, DV, 1>(ctx, dst);"
 $replacement2 = "ggml_cuda_flash_attn_ext_tile(ctx, dst); // Volta odd-GQA fallback"
 
-if ($contentFattn.Contains($target2)) {
-    $contentFattn = $contentFattn.Replace($target2, $replacement2)
-    Write-Host "[OK] Patched switch_ncols2 fallback for Volta odd GQA"
+if ($contentFattn.Contains($target2New)) {
+    $contentFattn = $contentFattn.Replace($target2New, $replacement2)
+    Write-Host "[OK] Patched switch_ncols2 fallback for Volta odd GQA (typed K/V signature)"
+} elseif ($contentFattn.Contains($target2Legacy)) {
+    $contentFattn = $contentFattn.Replace($target2Legacy, $replacement2)
+    Write-Host "[OK] Patched switch_ncols2 fallback for Volta odd GQA (legacy signature)"
 } else {
     throw "Could not find target2 in $fattnPath"
 }
 
 # 1.3 Quantized KV cache: dynamic pool allocation prevents continuous-batching dst overflow
 $target3 = "return f16_extra.end - (uintptr_t) dst->data;"
-$replacement3 = "return ggml_nbytes(dst); // Dynamic KV pool allocation prevents continuous-batching dst overflow"
+$replacement3 = "(void) f16_extra; return ggml_nbytes(dst); // Dynamic KV pool allocation prevents continuous-batching dst overflow"
 
 if ($contentFattn.Contains($target3)) {
     $contentFattn = $contentFattn.Replace($target3, $replacement3)
